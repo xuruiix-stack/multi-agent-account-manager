@@ -2,6 +2,8 @@ name: iOS 16 Unsigned IPA
 
 on:
   workflow_dispatch:
+  push:
+    branches: [ios16]
 
 permissions:
   contents: read
