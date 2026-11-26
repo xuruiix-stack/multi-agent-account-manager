@@ -2,7 +2,7 @@
 set -euo pipefail
 
 unset HOMEBREW_ASK
-export IPHONEOS_DEPLOYMENT_TARGET="17.0"
+export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-16.0}"
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
@@ -33,14 +33,20 @@ if xcrun simctl list runtimes 2>/dev/null | grep -qi 'iOS'; then
   HAS_IOS_RUNTIME=1
 fi
 
-python3 - "$ROOT_DIR/src-tauri/gen/apple/project.yml" "$HAS_IOS_RUNTIME" <<'PY'
+python3 - "$ROOT_DIR/src-tauri/gen/apple/project.yml" "$HAS_IOS_RUNTIME" "$IPHONEOS_DEPLOYMENT_TARGET" <<'PY'
 import pathlib
+import re
 import sys
 
 path = pathlib.Path(sys.argv[1])
 has_runtime = sys.argv[2] == "1"
+deployment_target = sys.argv[3]
 text = path.read_text(encoding="utf-8")
 orig = text
+
+text = re.sub(r"(\n\s+iOS:\s*)[\"']?\d+(\.\d+)*[\"']?", lambda m: m.group(1) + deployment_target, text)
+text = re.sub(r"(IPHONEOS_DEPLOYMENT_TARGET:\s*)[\"']?\d+(\.\d+)*[\"']?", lambda m: m.group(1) + deployment_target, text)
+text = re.sub(r"(deploymentTarget:[ \t]*)[\"']?\d+(\.\d+)*[\"']?", lambda m: m.group(1) + deployment_target, text)
 
 if "- sdk: Network.framework" not in text:
     anchor = "      - sdk: WebKit.framework\n"
@@ -138,7 +144,7 @@ SKIP_TAURI_XCODE_SCRIPT=1 xcodebuild \
   CODE_SIGNING_REQUIRED=NO \
   CODE_SIGN_IDENTITY="" \
   DEVELOPMENT_TEAM="" \
-  IPHONEOS_DEPLOYMENT_TARGET=17.0 \
+  IPHONEOS_DEPLOYMENT_TARGET="$IPHONEOS_DEPLOYMENT_TARGET" \
   build
 
 APP_PATH="$(find "$BUILD_DIR" -maxdepth 1 -name '*.app' -print -quit)"

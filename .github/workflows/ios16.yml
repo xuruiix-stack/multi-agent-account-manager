@@ -1,0 +1,53 @@
+name: iOS 16 Unsigned IPA
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ios16:
+    name: iOS 16+ (Unsigned IPA)
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ./src-tauri -> target
+      - name: Ensure iOS CLI dependencies
+        run: |
+          for pkg in xcodegen libimobiledevice cocoapods; do
+            brew list "$pkg" >/dev/null 2>&1 || brew install "$pkg"
+          done
+      - run: npm ci
+      - name: Build unsigned iOS IPA
+        run: bash scripts/build-ios-ipa.sh
+      - name: Verify minimum iOS version
+        run: |
+          cd "$RUNNER_TEMP"
+          rm -rf ipa-check && mkdir ipa-check && cd ipa-check
+          unzip -q "$GITHUB_WORKSPACE/src-tauri/target/ios/account-manager-ios-unsigned.ipa"
+          app_dir="$(find Payload -maxdepth 1 -name '*.app' -print -quit)"
+          exe="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app_dir/Info.plist")"
+          /usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$app_dir/Info.plist"
+          xcrun vtool -show-build "$app_dir/$exe" | tee vtool.txt
+          grep -Eq 'minos 16\.' vtool.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios16-unsigned-ipa
+          path: src-tauri/target/ios/account-manager-ios-unsigned.ipa
+          if-no-files-found: error

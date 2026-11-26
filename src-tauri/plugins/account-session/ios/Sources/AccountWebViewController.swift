@@ -217,6 +217,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
   private var capturedTypedIdentity: String = ""
   private var probeTimer: Timer?
   private var staleResetDone = false
+  private var legacyAuthPersisted = false
 
   private let headerView = UIView()
   private let backButton = UIButton(type: .system)
@@ -250,7 +251,31 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
   override func viewDidLoad() {
     super.viewDidLoad()
     setupUI()
+    if ProfileStore.usesLegacyJar {
+      NotificationCenter.default.addObserver(
+        self,
+        selector: #selector(handleWillResignActive),
+        name: UIApplication.willResignActiveNotification,
+        object: nil
+      )
+    }
     bindSessionSpec(currentSpec)
+  }
+
+  @objc private func handleWillResignActive() {
+    persistLegacyState()
+  }
+
+  private func persistLegacyState(spec: MobileAccountSessionSpec? = nil, webView: WKWebView? = nil) {
+    guard ProfileStore.usesLegacyJar else { return }
+    let target = spec ?? currentSpec
+    guard let uuid = UUID(uuidString: target.uuid) else { return }
+    ProfileStore.persist(uuid)
+    guard let wv = webView ?? mainWebView else { return }
+    wv.evaluateJavaScript(ProfileStore.localStorageDumpJs) { result, _ in
+      guard let json = result as? String, !json.isEmpty else { return }
+      ProfileStore.saveLocalStorage(uuid, snapshotJson: json)
+    }
   }
 
   deinit {
@@ -375,11 +400,15 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
   }
 
   func bindSessionSpec(_ spec: MobileAccountSessionSpec) {
+    if let previousWebView = mainWebView {
+      persistLegacyState(spec: currentSpec, webView: previousWebView)
+    }
     currentSpec = spec
     committedSent = false
     consecutiveLoggedOutCount = 0
     capturedTypedIdentity = ""
     staleResetDone = false
+    legacyAuthPersisted = false
     titleLabel.text = "\(spec.providerName) · \(spec.alias)"
 
     closePopupWebView()
@@ -387,19 +416,33 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     mainWebView?.removeFromSuperview()
     mainWebView = nil
 
-    guard #available(iOS 17.0, *), let uuid = UUID(uuidString: spec.uuid) else {
+    guard let uuid = UUID(uuidString: spec.uuid) else {
       AccountSessionCoordinator.shared.emitSessionFailed(spec: spec, reason: "iOS 多资料隔离初始化失败")
       dismiss(animated: true)
       return
     }
 
-    let dataStore = WKWebsiteDataStore(forIdentifier: uuid)
-    if let proxyRaw = spec.proxyUrl, !proxyRaw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-      if let proxyCfg = Self.buildHttpConnectProxyConfig(raw: proxyRaw) {
-        dataStore.proxyConfigurations = [proxyCfg]
+    let hasProxy = !(spec.proxyUrl ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    let dataStore: WKWebsiteDataStore
+    if #available(iOS 17.0, *) {
+      dataStore = WKWebsiteDataStore(forIdentifier: uuid)
+      if hasProxy, let proxyRaw = spec.proxyUrl {
+        if let proxyCfg = Self.buildHttpConnectProxyConfig(raw: proxyRaw) {
+          dataStore.proxyConfigurations = [proxyCfg]
+        }
+      } else {
+        dataStore.proxyConfigurations = []
       }
     } else {
-      dataStore.proxyConfigurations = []
+      if hasProxy {
+        AccountSessionCoordinator.shared.emitSessionFailed(
+          spec: spec,
+          reason: "iOS 16 不支持按账号设置代理（需 iOS 17+），为避免出口 IP 泄露已拒绝打开，请清空该账号的代理后重试"
+        )
+        dismiss(animated: true)
+        return
+      }
+      dataStore = ProfileStore.dataStore(for: uuid)
     }
 
     let config = WKWebViewConfiguration()
@@ -413,6 +456,11 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     if let tzScript = spec.timezoneInitScript, !tzScript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
       config.userContentController.addUserScript(
         WKUserScript(source: tzScript, injectionTime: .atDocumentStart, forMainFrameOnly: false)
+      )
+    }
+    if let restoreScript = ProfileStore.localStorageRestoreScript(uuid) {
+      config.userContentController.addUserScript(
+        WKUserScript(source: restoreScript, injectionTime: .atDocumentStart, forMainFrameOnly: true)
       )
     }
 
@@ -433,7 +481,16 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
 
     if let entryUrl = URL(string: spec.entryUrl) {
       spinner.startAnimating()
-      wv.load(URLRequest(url: entryUrl))
+      let expectedSeq = spec.switchSeq
+      let expectedViewId = spec.viewInstanceId
+      ProfileStore.prepare(uuid) { [weak self, weak wv] _ in
+        guard let self = self, let wv = wv, self.mainWebView === wv,
+              self.currentSpec.switchSeq == expectedSeq,
+              self.currentSpec.viewInstanceId == expectedViewId else {
+          return
+        }
+        wv.load(URLRequest(url: entryUrl))
+      }
     }
 
     probeTimer = Timer.scheduledTimer(withTimeInterval: 1.1, repeats: true) { [weak self] _ in
@@ -451,6 +508,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
   func closeFromManager() {
     probeTimer?.invalidate()
     probeTimer = nil
+    persistLegacyState()
     closePopupWebView()
     mainWebView?.stopLoading()
     if presentingViewController != nil {
@@ -465,6 +523,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     }
     probeTimer?.invalidate()
     probeTimer = nil
+    persistLegacyState()
     let spec = currentSpec
     AccountSessionCoordinator.shared.emitActivityClosed(spec: spec)
     dismiss(animated: true)
@@ -545,6 +604,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     if webView === mainWebView {
       spinner.stopAnimating()
       runProbeTick()
+      persistLegacyState()
     }
   }
 
@@ -663,6 +723,10 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
       if isAuth {
         self.consecutiveLoggedOutCount = 0
         self.staleResetDone = false
+        if !self.legacyAuthPersisted {
+          self.legacyAuthPersisted = true
+          self.persistLegacyState(spec: spec)
+        }
         let email = (dict["email"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedId = !email.isEmpty ? email : self.capturedTypedIdentity
         let avatar = dict["avatar"] as? String
