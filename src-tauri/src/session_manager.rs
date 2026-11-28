@@ -8793,7 +8793,7 @@ impl SessionManager {
     if !caps.multi_profile_supported {
       let mut locked = self.inner.lock().await;
       #[cfg(target_os = "ios")]
-      let msg = "当前系统 WKWebView 不支持独立会话隔离（需 iOS 17+）";
+      let msg = "当前系统 WKWebView 不支持独立会话隔离（需 iOS 15+）";
       #[cfg(not(target_os = "ios"))]
       let msg = "当前设备系统 WebView 不支持 MULTI_PROFILE 多资料隔离，请先更新 Android System WebView 后重试";
       locked.notice = Some(msg.to_string());

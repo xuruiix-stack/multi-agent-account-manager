@@ -1,0 +1,160 @@
+name: iOS 15/16 TrollStore build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ios16-port]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios16-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ios:
+    name: iOS 15+ (unsigned IPA + TrollStore tipa)
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+      EXPECTED_MIN_OS: "15.0"
+      BUNDLE_ID: com.ldjx.accountmanager
+      OUT_DIR: src-tauri/target/ios
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ./src-tauri -> target
+      - name: Ensure iOS CLI dependencies
+        run: |
+          for pkg in xcodegen libimobiledevice cocoapods ldid; do
+            brew list "$pkg" >/dev/null 2>&1 || brew install "$pkg"
+          done
+      - run: npm ci
+      - name: Build unsigned iOS IPA
+        run: bash scripts/build-ios-ipa.sh
+
+      - name: Extract app
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/ipa-work"
+          rm -rf "$WORK"
+          mkdir -p "$WORK"
+          unzip -q "$OUT_DIR/account-manager-ios-unsigned.ipa" -d "$WORK"
+          APP_DIR="$(find "$WORK/Payload" -maxdepth 1 -name '*.app' -print -quit)"
+          if [ -z "$APP_DIR" ]; then
+            echo "Payload 中未找到 .app" >&2
+            exit 1
+          fi
+          EXEC_NAME="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP_DIR/Info.plist")"
+          echo "WORK=$WORK" >> "$GITHUB_ENV"
+          echo "APP_DIR=$APP_DIR" >> "$GITHUB_ENV"
+          echo "EXEC_NAME=$EXEC_NAME" >> "$GITHUB_ENV"
+          echo "app: $APP_DIR, executable: $EXEC_NAME"
+
+      - name: Verify deployment target (Info.plist + LC_BUILD_VERSION)
+        run: |
+          set -euo pipefail
+          python3 - "$APP_DIR/Info.plist" "$EXPECTED_MIN_OS" <<'PY'
+          import plistlib, sys
+          with open(sys.argv[1], "rb") as f:
+              info = plistlib.load(f)
+          got = str(info.get("MinimumOSVersion"))
+          print(f"MinimumOSVersion = {got}")
+          print(f"CFBundleIdentifier = {info.get('CFBundleIdentifier')}")
+          if got != sys.argv[2]:
+              sys.exit(f"MinimumOSVersion 期望 {sys.argv[2]}，实际 {got}")
+          PY
+
+          BIN="$APP_DIR/$EXEC_NAME"
+          echo "== vtool -show-build =="
+          xcrun vtool -show-build "$BIN" || true
+          echo "== otool -l (LC_BUILD_VERSION / LC_VERSION_MIN_IPHONEOS) =="
+          MINOS="$(otool -l "$BIN" | awk '
+            /cmd LC_BUILD_VERSION/ {inb=1; next}
+            /cmd LC_VERSION_MIN_IPHONEOS/ {inv=1; next}
+            inb && $1=="minos" {print $2; exit}
+            inv && $1=="version" {print $2; exit}
+          ')"
+          echo "minos = ${MINOS:-<none>}"
+          if [ "$MINOS" != "$EXPECTED_MIN_OS" ]; then
+            echo "主二进制 minos 期望 $EXPECTED_MIN_OS，实际 ${MINOS:-<none>}" >&2
+            exit 1
+          fi
+
+          # 额外检查：iOS 17 专属的 Swift 符号（Network.ProxyConfiguration）必须是弱引用，
+          # 否则 iOS 16 上 dyld 加载即崩溃。WebKit 的 ObjC 方法走 objc_msgSend，不在符号表里。
+          echo "== 强引用 ProxyConfiguration 检查 =="
+          if nm -m "$BIN" 2>/dev/null | grep -i 'ProxyConfiguration' | grep 'undefined' | grep -vq 'weak'; then
+            nm -m "$BIN" | grep -i 'ProxyConfiguration' | grep 'undefined' || true
+            echo "发现非弱引用的 ProxyConfiguration 符号，iOS 16 上会加载失败" >&2
+            exit 1
+          fi
+          echo "OK"
+
+      - name: Fake-sign with ldid (TrollStore)
+        run: |
+          set -euo pipefail
+          ENT="$RUNNER_TEMP/entitlements.plist"
+          # 保持沙盒：不添加 com.apple.private.security.no-sandbox / platform-application 等私有权限。
+          cat > "$ENT" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>application-identifier</key>
+            <string>${BUNDLE_ID}</string>
+            <key>get-task-allow</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
+          plutil -lint "$ENT"
+          rm -rf "$APP_DIR/_CodeSignature" "$APP_DIR/embedded.mobileprovision"
+
+          # 先签内嵌的 framework / dylib（若有），再签主二进制。
+          if [ -d "$APP_DIR/Frameworks" ]; then
+            find "$APP_DIR/Frameworks" -maxdepth 1 \( -name '*.dylib' -o -name '*.framework' \) -print0 | while IFS= read -r -d '' item; do
+              if [ -d "$item" ]; then
+                fw_exec="$item/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$item/Info.plist")"
+                ldid -S "$fw_exec"
+              else
+                ldid -S "$item"
+              fi
+            done
+          fi
+          ldid -S"$ENT" "$APP_DIR/$EXEC_NAME"
+
+          echo "== 签名后的 entitlements =="
+          ldid -e "$APP_DIR/$EXEC_NAME"
+
+      - name: Package TrollStore tipa
+        run: |
+          set -euo pipefail
+          (
+            cd "$WORK"
+            zip -qry "account-manager-ios16-trollstore.tipa" Payload
+          )
+          mv "$WORK/account-manager-ios16-trollstore.tipa" "$OUT_DIR/"
+          ls -lh "$OUT_DIR"/account-manager-ios-unsigned.ipa "$OUT_DIR"/account-manager-ios16-trollstore.tipa
+          shasum -a 256 "$OUT_DIR"/account-manager-ios-unsigned.ipa "$OUT_DIR"/account-manager-ios16-trollstore.tipa
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ios16-trollstore
+          path: |
+            src-tauri/target/ios/account-manager-ios16-trollstore.tipa
+            src-tauri/target/ios/account-manager-ios-unsigned.ipa
+          if-no-files-found: error

@@ -118,13 +118,10 @@ public class AccountSessionPlugin: Plugin {
 
   @objc public func checkCapabilities(_ invoke: Invoke) {
     DispatchQueue.main.async {
-      if #available(iOS 17.0, *) {
-        WKWebsiteDataStore.fetchAllDataStoreIdentifiers { uuids in
-          let names = uuids.map { $0.uuidString.lowercased() }
-          invoke.resolve(CapabilitiesResult(multiProfileSupported: true, profileNames: names))
-        }
-      } else {
-        invoke.resolve(CapabilitiesResult(multiProfileSupported: false, profileNames: []))
+      // iOS 17+：原生 fetchAllDataStoreIdentifiers；iOS 15/16：legacy-profiles 目录下的 <uuid>.json。
+      AccountProfileStore.fetchProfileIds { uuids in
+        let names = uuids.map { $0.uuidString.lowercased() }
+        invoke.resolve(CapabilitiesResult(multiProfileSupported: true, profileNames: names))
       }
     }
   }
@@ -147,10 +144,6 @@ public class AccountSessionPlugin: Plugin {
         viewInstanceId: args.viewInstanceId,
         isColdStart: args.isColdStart
       )
-      guard #available(iOS 17.0, *) else {
-        invoke.reject("多账号隔离需要 iOS 17.0 及以上系统")
-        return
-      }
       guard let parsedUuid = UUID(uuidString: spec.uuid) else {
         invoke.reject("账号资料 UUID 无效")
         return
@@ -181,8 +174,8 @@ public class AccountSessionPlugin: Plugin {
         }
 
         if spec.isColdStart {
-          WKWebsiteDataStore.fetchAllDataStoreIdentifiers { uuids in
-            let found = uuids.contains { $0 == parsedUuid }
+          // iOS 17+ 查原生 identifier 列表；iOS 15/16 查 legacy-profiles/<uuid>.json 是否存在。
+          AccountProfileStore.profileExists(parsedUuid) { found in
             if !found {
               invoke.reject("已提交账号的 Profile 不存在")
               return
@@ -227,10 +220,6 @@ public class AccountSessionPlugin: Plugin {
     do {
       let args = try invoke.parseArgs(DeleteProfileArgs.self)
       let normUuid = args.uuid.lowercased()
-      guard #available(iOS 17.0, *) else {
-        invoke.resolve()
-        return
-      }
       guard let parsedUuid = UUID(uuidString: normUuid) else {
         invoke.reject("账号资料 UUID 无效")
         return
@@ -240,17 +229,12 @@ public class AccountSessionPlugin: Plugin {
           invoke.reject("目标 Profile 视图尚未销毁")
           return
         }
-        WKWebsiteDataStore.fetchAllDataStoreIdentifiers { uuids in
-          guard uuids.contains(parsedUuid) else {
+        // iOS 17+：remove(forIdentifier:)；iOS 15/16：清空内存 store 并删除 legacy-profiles/<uuid>.json。
+        AccountProfileStore.removeProfile(parsedUuid) { err in
+          if let err = err {
+            invoke.reject("删除 iOS 隔离资料失败: \(err.localizedDescription)")
+          } else {
             invoke.resolve()
-            return
-          }
-          WKWebsiteDataStore.remove(forIdentifier: parsedUuid) { err in
-            if let err = err {
-              invoke.reject("删除 iOS 隔离资料失败: \(err.localizedDescription)")
-            } else {
-              invoke.resolve()
-            }
           }
         }
       }
@@ -262,10 +246,6 @@ public class AccountSessionPlugin: Plugin {
   @objc public func copyProfileCookie(_ invoke: Invoke) {
     do {
       let args = try invoke.parseArgs(CopyProfileCookieArgs.self)
-      guard #available(iOS 17.0, *) else {
-        invoke.reject("Cookie 隔离需要 iOS 17.0 及以上系统")
-        return
-      }
       guard let parsedUuid = UUID(uuidString: args.uuid),
             let entryUrl = URL(string: args.url),
             let entryHost = entryUrl.host?.lowercased() else {
@@ -274,29 +254,31 @@ public class AccountSessionPlugin: Plugin {
       }
 
       DispatchQueue.main.async {
-        let store = WKWebsiteDataStore(forIdentifier: parsedUuid)
-        store.httpCookieStore.getAllCookies { cookies in
-          let now = Date()
-          var pairs: [String] = []
-          for cookie in cookies {
-            if let exp = cookie.expiresDate, exp <= now {
-              continue
+        // iOS 15/16 上 prepareDataStore 会先把磁盘 Cookie 恢复进 nonPersistent store。
+        AccountProfileStore.prepareDataStore(for: parsedUuid) { store in
+          store.httpCookieStore.getAllCookies { cookies in
+            let now = Date()
+            var pairs: [String] = []
+            for cookie in cookies {
+              if let exp = cookie.expiresDate, exp <= now {
+                continue
+              }
+              let domain = cookie.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
+              if domain.isEmpty || entryHost == domain || entryHost.hasSuffix("." + domain) {
+                pairs.append("\(cookie.name)=\(cookie.value)")
+              }
             }
-            let domain = cookie.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
-            if domain.isEmpty || entryHost == domain || entryHost.hasSuffix("." + domain) {
-              pairs.append("\(cookie.name)=\(cookie.value)")
+            if pairs.isEmpty {
+              invoke.reject("该账号暂无可复制的 Cookie，请先登录")
+              return
             }
+            let header = pairs.joined(separator: "; ")
+            UIPasteboard.general.setItems(
+              [["public.utf8-plain-text": header]],
+              options: [.localOnly: true]
+            )
+            invoke.resolve()
           }
-          if pairs.isEmpty {
-            invoke.reject("该账号暂无可复制的 Cookie，请先登录")
-            return
-          }
-          let header = pairs.joined(separator: "; ")
-          UIPasteboard.general.setItems(
-            [["public.utf8-plain-text": header]],
-            options: [.localOnly: true]
-          )
-          invoke.resolve()
         }
       }
     } catch {
@@ -307,10 +289,6 @@ public class AccountSessionPlugin: Plugin {
   @objc public func importProfileCookies(_ invoke: Invoke) {
     do {
       let args = try invoke.parseArgs(ImportProfileCookiesArgs.self)
-      guard #available(iOS 17.0, *) else {
-        invoke.reject("导入 Cookie 需要 iOS 17.0 及以上系统")
-        return
-      }
       guard let parsedUuid = UUID(uuidString: args.uuid),
             let defaultUrl = URL(string: args.url) else {
         invoke.reject("账号资料标识或服务地址无效")
@@ -318,7 +296,6 @@ public class AccountSessionPlugin: Plugin {
       }
 
       DispatchQueue.main.async {
-        let store = WKWebsiteDataStore(forIdentifier: parsedUuid)
         var parsedCookies: [HTTPCookie] = []
         for header in args.cookies {
           let trimmed = header.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -332,15 +309,21 @@ public class AccountSessionPlugin: Plugin {
           return
         }
 
-        let group = DispatchGroup()
-        for cookie in parsedCookies {
-          group.enter()
-          store.httpCookieStore.setCookie(cookie) {
-            group.leave()
+        // iOS 15/16：先恢复磁盘 Cookie，再叠加导入，最后整体落盘（同时创建 legacy-profiles/<uuid>.json，
+        // 使后续 checkCapabilities / 冷启动检查能看到该资料）。iOS 17+ persist 为空操作。
+        AccountProfileStore.prepareDataStore(for: parsedUuid) { store in
+          let group = DispatchGroup()
+          for cookie in parsedCookies {
+            group.enter()
+            store.httpCookieStore.setCookie(cookie) {
+              group.leave()
+            }
           }
-        }
-        group.notify(queue: .main) {
-          invoke.resolve()
+          group.notify(queue: .main) {
+            AccountProfileStore.persist(parsedUuid) {
+              invoke.resolve()
+            }
+          }
         }
       }
     } catch {
@@ -351,50 +334,47 @@ public class AccountSessionPlugin: Plugin {
   @objc public func exportProfileCookies(_ invoke: Invoke) {
     do {
       let args = try invoke.parseArgs(ExportProfileCookiesArgs.self)
-      guard #available(iOS 17.0, *) else {
-        invoke.reject("导出 Cookie 需要 iOS 17.0 及以上系统")
-        return
-      }
       guard let parsedUuid = UUID(uuidString: args.uuid) else {
         invoke.reject("账号资料标识无效")
         return
       }
       let allowed = args.allowedHosts.map { $0.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased() }.filter { !$0.isEmpty }
       DispatchQueue.main.async {
-        let store = WKWebsiteDataStore(forIdentifier: parsedUuid)
-        store.httpCookieStore.getAllCookies { cookies in
-          let now = Date()
-          var items: [ExportedCookieItem] = []
-          for cookie in cookies {
-            if let exp = cookie.expiresDate, exp <= now {
-              continue
-            }
-            let rawDomain = cookie.domain.lowercased()
-            let normDomain = rawDomain.trimmingCharacters(in: CharacterSet(charactersIn: "."))
-            if normDomain.isEmpty { continue }
-            let matched = allowed.isEmpty || allowed.contains { ah in
-              normDomain == ah || normDomain.hasSuffix("." + ah) || ah.hasSuffix("." + normDomain)
-            }
-            if !matched { continue }
-            var maxAge: Int64? = nil
-            if let exp = cookie.expiresDate {
-              let secs = Int64(exp.timeIntervalSince(now))
-              if secs > 0 {
-                maxAge = min(secs, 365 * 86400)
+        AccountProfileStore.prepareDataStore(for: parsedUuid) { store in
+          store.httpCookieStore.getAllCookies { cookies in
+            let now = Date()
+            var items: [ExportedCookieItem] = []
+            for cookie in cookies {
+              if let exp = cookie.expiresDate, exp <= now {
+                continue
               }
+              let rawDomain = cookie.domain.lowercased()
+              let normDomain = rawDomain.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+              if normDomain.isEmpty { continue }
+              let matched = allowed.isEmpty || allowed.contains { ah in
+                normDomain == ah || normDomain.hasSuffix("." + ah) || ah.hasSuffix("." + normDomain)
+              }
+              if !matched { continue }
+              var maxAge: Int64? = nil
+              if let exp = cookie.expiresDate {
+                let secs = Int64(exp.timeIntervalSince(now))
+                if secs > 0 {
+                  maxAge = min(secs, 365 * 86400)
+                }
+              }
+              items.append(ExportedCookieItem(
+                name: cookie.name,
+                value: cookie.value,
+                domain: rawDomain.hasPrefix(".") ? rawDomain : normDomain,
+                path: cookie.path.isEmpty ? "/" : cookie.path,
+                secure: cookie.isSecure,
+                httpOnly: cookie.isHTTPOnly,
+                sameSite: nil,
+                maxAgeSecs: maxAge
+              ))
             }
-            items.append(ExportedCookieItem(
-              name: cookie.name,
-              value: cookie.value,
-              domain: rawDomain.hasPrefix(".") ? rawDomain : normDomain,
-              path: cookie.path.isEmpty ? "/" : cookie.path,
-              secure: cookie.isSecure,
-              httpOnly: cookie.isHTTPOnly,
-              sameSite: nil,
-              maxAgeSecs: maxAge
-            ))
+            invoke.resolve(ExportProfileCookiesResult(cookies: items))
           }
-          invoke.resolve(ExportProfileCookiesResult(cookies: items))
         }
       }
     } catch {

@@ -218,6 +218,10 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
   private var probeTimer: Timer?
   private var staleResetDone = false
   private var hasConfirmedAuth = false
+  /// 当前 WebView 绑定的资料 UUID（用于切换/关闭时把 iOS 15/16 回退 store 的 Cookie 落盘）。
+  private var boundProfileId: UUID?
+  /// 每次 bindSessionSpec 自增；异步准备 dataStore 回调时用于丢弃过期的绑定请求。
+  private var bindGeneration: UInt64 = 0
 
   private let headerView = UIView()
   private let backButton = UIButton(type: .system)
@@ -256,6 +260,12 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
 
   deinit {
     probeTimer?.invalidate()
+    // 兜底落盘（iOS 15/16）；只捕获 UUID，不引用 self。
+    if let uuid = boundProfileId {
+      DispatchQueue.main.async {
+        AccountProfileStore.persist(uuid)
+      }
+    }
     AccountSessionCoordinator.shared.detachController(self)
   }
 
@@ -386,24 +396,61 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
 
     closePopupWebView()
     probeTimer?.invalidate()
+    probeTimer = nil
+    mainWebView?.stopLoading()
     mainWebView?.removeFromSuperview()
     mainWebView = nil
 
-    guard #available(iOS 17.0, *), let uuid = UUID(uuidString: spec.uuid) else {
+    // 切换账号 / 重新绑定前，先把上一份资料的 Cookie 落盘（iOS 15/16 回退实现需要；iOS 17 为空操作）。
+    if let previous = boundProfileId {
+      AccountProfileStore.persist(previous)
+    }
+    bindGeneration &+= 1
+    let generation = bindGeneration
+
+    guard let uuid = UUID(uuidString: spec.uuid) else {
+      boundProfileId = nil
       AccountSessionCoordinator.shared.emitSessionFailed(spec: spec, reason: "iOS 多资料隔离初始化失败")
       dismiss(animated: true)
       return
     }
+    boundProfileId = uuid
+    spinner.startAnimating()
 
-    let dataStore = WKWebsiteDataStore(forIdentifier: uuid)
-    if let proxyRaw = spec.proxyUrl, !proxyRaw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-      if let proxyCfg = Self.buildHttpConnectProxyConfig(raw: proxyRaw) {
-        dataStore.proxyConfigurations = [proxyCfg]
-      }
-    } else {
-      dataStore.proxyConfigurations = []
+    // iOS 17+：同步拿到原生 WKWebsiteDataStore(forIdentifier:)，行为与原实现一致。
+    // iOS 15/16：LegacyProfileStore 先把磁盘 Cookie 全部 setCookie 回 nonPersistent store，
+    // 所有回调完成后才回到这里建 WebView 并加载页面，避免首个请求不带登录态。
+    AccountProfileStore.prepareDataStore(for: uuid) { [weak self] dataStore in
+      guard let self = self, self.bindGeneration == generation else { return }
+      // iOS 15/16：立即落盘一次，确保 legacy-profiles/<uuid>.json 存在（资料"已创建"标记）。
+      AccountProfileStore.persist(uuid)
+      self.applyProxySettings(spec: spec, dataStore: dataStore)
+      self.attachMainWebView(spec: spec, dataStore: dataStore)
     }
+  }
 
+  private func applyProxySettings(spec: MobileAccountSessionSpec, dataStore: WKWebsiteDataStore) {
+    let proxyRaw = spec.proxyUrl?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    if #available(iOS 17.0, *) {
+      if !proxyRaw.isEmpty {
+        if let proxyCfg = Self.buildHttpConnectProxyConfig(raw: proxyRaw) {
+          dataStore.proxyConfigurations = [proxyCfg]
+        }
+      } else {
+        dataStore.proxyConfigurations = []
+      }
+    } else if !proxyRaw.isEmpty {
+      // iOS 15/16 没有 per-store 代理（WKWebsiteDataStore.proxyConfigurations 为 iOS 17 API），
+      // 这里只忽略并提示，不影响会话打开。
+      NSLog("[account-session] iOS 16 不支持单账号代理，已忽略 proxyUrl (uuid=%@)", spec.uuid)
+      AccountSessionCoordinator.shared.emitExternalAuthUnavailable(
+        spec: spec,
+        reason: "iOS 16 不支持单账号代理（需 iOS 17+），本次会话已忽略代理设置并直连"
+      )
+    }
+  }
+
+  private func attachMainWebView(spec: MobileAccountSessionSpec, dataStore: WKWebsiteDataStore) {
     let config = WKWebViewConfiguration()
     config.websiteDataStore = dataStore
     config.allowsInlineMediaPlayback = true
@@ -450,11 +497,19 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     titleLabel.text = title
   }
 
+  /// 把当前绑定资料的 Cookie 落盘（iOS 17+ 为空操作，原生 store 自动持久化）。
+  func persistBoundProfile() {
+    if let uuid = boundProfileId {
+      AccountProfileStore.persist(uuid)
+    }
+  }
+
   func closeFromManager() {
     probeTimer?.invalidate()
     probeTimer = nil
     closePopupWebView()
     mainWebView?.stopLoading()
+    persistBoundProfile()
     if presentingViewController != nil {
       dismiss(animated: true)
     }
@@ -467,6 +522,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     }
     probeTimer?.invalidate()
     probeTimer = nil
+    persistBoundProfile()
     let spec = currentSpec
     AccountSessionCoordinator.shared.emitActivityClosed(spec: spec)
     dismiss(animated: true)
